@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, watch } from "vue";
+import { computed, nextTick, onMounted, reactive, ref, watch } from "vue";
 import AtmedSectionCard from "./components/AtmedSectionCard.vue";
 import CatalogAutocomplete from "./components/CatalogAutocomplete.vue";
 import SignosVitalesModal from "./components/SignosVitalesModal.vue";
@@ -142,8 +142,9 @@ const paciente = reactive({
   estatusCodigo: "",
 });
 
+/** Foto agenda/asigna: URL directa /derech/foto (sin blob; backend repara JPEG truncados). */
 const photoFailed = ref(false);
-const patientPhotoSrc = ref("");
+const photoEpoch = ref(0);
 const photoError = ref("");
 const selectedAgendaRow = ref<Record<string, unknown> | null>(null);
 const calMonth = ref(fechaLocalIso().slice(0, 7));
@@ -572,7 +573,7 @@ function syncCronicosEnAnalisis() {
 }
 
 const consultaPhotoFailed = ref(false);
-const consultaPhotoSrc = ref("");
+const consultaPhotoEpoch = ref(0);
 const consultaPhotoError = ref("");
 const consultaLoadedFolio = ref(0);
 
@@ -1254,69 +1255,60 @@ const prefix = computed(() => {
 });
 
 const patientPhotoUrl = computed(() => {
-  if (!asignar.ficha.trim()) return "";
+  if (!asignar.ficha.trim() || photoFailed.value) return "";
   const base = props.apiBase.replace(/\/+$/, "");
   const qs = new URLSearchParams({
     ficha: asignar.ficha.trim(),
     num_fam: String(asignar.codigo || "00").padStart(2, "0"),
     emp_clave: String(asignar.empresa ?? 0),
+    _v: String(photoEpoch.value),
   });
   return `${base}${prefix.value}/derech/foto?${qs.toString()}`;
 });
 
 const consultaPhotoUrl = computed(() => {
-  if (!citaCtx.ficha.trim()) return "";
+  if (!citaCtx.ficha.trim() || consultaPhotoFailed.value) return "";
   const base = props.apiBase.replace(/\/+$/, "");
   const qs = new URLSearchParams({
     ficha: citaCtx.ficha.trim(),
     num_fam: String(citaCtx.codigo || "00").padStart(2, "0"),
     emp_clave: String(citaCtx.empresa ?? 0),
+    _v: String(consultaPhotoEpoch.value),
   });
   return `${base}${prefix.value}/derech/foto?${qs.toString()}`;
 });
 
-async function cargarFoto(url: string, destino: "agenda" | "consulta") {
-  const src = destino === "agenda" ? patientPhotoSrc : consultaPhotoSrc;
-  const fail = destino === "agenda" ? photoFailed : consultaPhotoFailed;
-  const msg = destino === "agenda" ? photoError : consultaPhotoError;
-  if (src.value.startsWith("blob:")) URL.revokeObjectURL(src.value);
-  src.value = "";
-  msg.value = "";
-  fail.value = false;
-  if (!url) return;
-  try {
-    const res = await fetch(url);
-    if (!res.ok) {
-      fail.value = true;
-      let detail = "";
-      try {
-        const body = (await res.json()) as { detail?: string };
-        detail = String(body?.detail || "");
-      } catch {
-        detail = "";
-      }
-      msg.value = detail || "Sin fotografía";
-      return;
-    }
-    const blob = await res.blob();
-    if (!blob.type.startsWith("image/")) {
-      fail.value = true;
-      msg.value = "La respuesta no es una imagen";
-      return;
-    }
-    src.value = URL.createObjectURL(blob);
-  } catch {
-    fail.value = true;
-    msg.value = "No se pudo consultar la fotografía";
-  }
+watch(
+  () => [asignar.ficha, asignar.codigo, asignar.empresa] as const,
+  async () => {
+    photoFailed.value = false;
+    photoError.value = "";
+    photoEpoch.value += 1;
+    await nextTick();
+  },
+  { flush: "sync" },
+);
+
+watch(
+  () => [citaCtx.ficha, citaCtx.codigo, citaCtx.empresa] as const,
+  async () => {
+    consultaPhotoFailed.value = false;
+    consultaPhotoError.value = "";
+    consultaPhotoEpoch.value += 1;
+    await nextTick();
+  },
+  { flush: "sync" },
+);
+
+function onAgendaPhotoError() {
+  photoFailed.value = true;
+  photoError.value = "Sin fotografía";
 }
 
-watch(patientPhotoUrl, (url) => {
-  void cargarFoto(url, "agenda");
-}, { immediate: true });
-watch(consultaPhotoUrl, (url) => {
-  void cargarFoto(url, "consulta");
-}, { immediate: true });
+function onConsultaPhotoError() {
+  consultaPhotoFailed.value = true;
+  consultaPhotoError.value = "Sin fotografía";
+}
 
 const consultaStatusLine = computed(() => {
   const d = new Date(`${fecha.value.slice(0, 10)}T12:00:00`);
@@ -3049,11 +3041,15 @@ onMounted(async () => {
               <div class="siah-paciente-card">
                 <div class="siah-foto-wrap">
                   <img
-                    v-if="patientPhotoSrc && !photoFailed"
-                    :src="patientPhotoSrc"
+                    v-if="patientPhotoUrl"
+                    :key="patientPhotoUrl"
+                    :src="patientPhotoUrl"
                     alt="Foto del paciente"
                     class="siah-foto"
-                    @error="photoFailed = true"
+                    decoding="async"
+                    fetchpriority="high"
+                    @load="photoFailed = false"
+                    @error="onAgendaPhotoError"
                   />
                   <div v-else class="siah-foto siah-foto--placeholder">
                     <span v-if="paciente.loading">…</span>
@@ -3391,11 +3387,15 @@ onMounted(async () => {
               </div>
               <div class="self-stretch">
                 <img
-                  v-if="consultaPhotoSrc && !consultaPhotoFailed"
-                  :src="consultaPhotoSrc"
+                  v-if="consultaPhotoUrl"
+                  :key="consultaPhotoUrl"
+                  :src="consultaPhotoUrl"
                   alt="Foto del paciente"
                   class="w-full min-h-[88px] max-w-[120px] md:max-w-none object-cover rounded-lg border border-default bg-elevated"
-                  @error="consultaPhotoFailed = true"
+                  decoding="async"
+                  fetchpriority="high"
+                  @load="consultaPhotoFailed = false"
+                  @error="onConsultaPhotoError"
                 />
                 <div
                   v-else
